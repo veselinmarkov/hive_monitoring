@@ -1,0 +1,98 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hive-backend
+  namespace: hive
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: hive-backend
+  template:
+    metadata:
+      labels:
+        app: hive-backend
+    spec:
+      serviceAccountName: hive-backend
+
+      initContainers:
+        # Fetches the Django secret key from SSM (via IRSA) and combines it with
+        # the in-cluster MySQL credentials (from the mysql-credentials Secret) to
+        # write a .env file that Django reads at startup.
+        - name: fetch-secrets
+          image: amazon/aws-cli:latest
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              SECRET_KEY=$(aws ssm get-parameter --name /hive/django/secret_key \
+                --with-decryption --region eu-central-1 \
+                --query 'Parameter.Value' --output text)
+              printf 'DATABASE_URL=mysql://%s:%s@mysql:3306/%s\nSECRET_KEY=%s\n' \
+                "$DB_USER" "$DB_PASS" "$DB_NAME" "$SECRET_KEY" > /secrets/.env
+          env:
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: username
+            - name: DB_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: password
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-credentials
+                  key: database
+          volumeMounts:
+            - name: secrets
+              mountPath: /secrets
+
+      containers:
+        - name: hive-backend
+          image: 412265554969.dkr.ecr.eu-central-1.amazonaws.com/hive-backend:latest
+          ports:
+            - containerPort: 80
+          env:
+            # Points Django settings to the .env file written by the init container
+            - name: ENV_FILE_LOCATION
+              value: /secrets/.env
+            - name: AWS_REGION
+              value: eu-central-1
+            - name: DEVELOP
+              value: "False"
+            - name: GUNICORN_HOST
+              value: "127.0.0.1:8000"
+            - name: PORT
+              value: "80"
+          volumeMounts:
+            - name: secrets
+              mountPath: /secrets
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            failureThreshold: 3
+
+      volumes:
+        - name: secrets
+          emptyDir: {}
